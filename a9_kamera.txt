@@ -1,0 +1,563 @@
+import datetime
+import json
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+CAM_IP = "192.168.4.153"
+CAM_PORT = 8080
+CMD_START = b"\x42\x76"  # Bv
+
+WEB_HOST = "0.0.0.0"
+WEB_PORT = 8081
+
+SAVE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "a9_kayitlar")
+KEEP_AVI_AFTER_CONVERT = False  # True yaparsan dönüşümden sonra .avi dosyasını da saklar
+
+latest_frame = None
+frame_lock = threading.Lock()
+frame_event = threading.Event()
+
+rec_lock = threading.Lock()
+rec_requested = False
+active_writer = None
+
+stop_flag = False
+stats = {
+    "fps": 0.0,
+    "packets": 0,
+    "frames": 0,
+    "recording": False,
+    "converting": False,
+    "convert_msg": "",
+    "rec_file": "-",
+    "rec_frames": 0,
+    "rec_seconds": 0.0,
+}
+
+
+def get_jpeg_size(data: bytes):
+    i = 2
+    n = len(data)
+    while i + 9 < n:
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        marker = data[i + 1]
+        if marker in (0xC0, 0xC1, 0xC2):
+            h, w = struct.unpack(">HH", data[i + 5 : i + 9])
+            return w, h
+        if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+            i += 2
+            continue
+        if i + 4 > n:
+            break
+        seg_len = struct.unpack(">H", data[i + 2 : i + 4])[0]
+        i += 2 + seg_len
+    return 640, 480
+
+
+class MjpegAviWriter:
+    def __init__(self, filepath: str, width: int, height: int, fps: int = 15):
+        self.filepath = filepath
+        self.filename = os.path.basename(filepath)
+        self.width = width
+        self.height = height
+        self.fps = max(1, fps)
+        self.f = open(filepath, "wb")
+        self.index = []
+        self.start_time = time.time()
+        self.frame_count = 0
+        self._write_headers(placeholder=True)
+        self.movi_list_size_pos = self.f.tell()
+        self.f.write(b"LIST\x00\x00\x00\x00movi")
+        self.movi_start = self.f.tell() - 4
+
+    def _write_headers(self, placeholder=False, avg_fps=None, total_frames=0):
+        fps = avg_fps if avg_fps else float(self.fps)
+        us_per_frame = int(1_000_000 / max(1.0, fps))
+        rate = int(round(fps * 1000))
+        scale = 1000
+        max_bytes_per_sec = self.width * self.height * 3
+
+        avih = struct.pack(
+            "<IIIIIIIIIIIIII",
+            us_per_frame, max_bytes_per_sec, 0, 0x10, total_frames, 0, 1,
+            self.width * self.height, self.width, self.height, 0, 0, 0, 0,
+        )
+        strh = struct.pack(
+            "<4s4sIHHIIIIIIIIhhhh",
+            b"vids", b"MJPG", 0, 0, 0, 0, scale, rate, 0, total_frames,
+            self.width * self.height, 0xFFFFFFFF, 0, 0, 0, self.width, self.height,
+        )
+        strf = struct.pack(
+            "<IIIHHIIIII",
+            40, self.width, self.height, 1, 24,
+            int.from_bytes(b"MJPG", "little"),
+            self.width * self.height * 3, 0, 0, 0,
+        )
+        strl_body = (
+            b"strl"
+            + b"strh" + struct.pack("<I", len(strh)) + strh
+            + b"strf" + struct.pack("<I", len(strf)) + strf
+        )
+        hdrl_body = (
+            b"hdrl"
+            + b"avih" + struct.pack("<I", len(avih)) + avih
+            + b"LIST" + struct.pack("<I", len(strl_body)) + strl_body
+        )
+
+        if placeholder:
+            self.f.write(b"RIFF\x00\x00\x00\x00AVI ")
+            self.hdrl_pos = self.f.tell()
+            self.f.write(b"LIST" + struct.pack("<I", len(hdrl_body)) + hdrl_body)
+        else:
+            self.f.seek(self.hdrl_pos)
+            self.f.write(b"LIST" + struct.pack("<I", len(hdrl_body)) + hdrl_body)
+
+    def write_frame(self, jpeg_bytes: bytes):
+        size = len(jpeg_bytes)
+        offset = self.f.tell() - self.movi_start
+        self.f.write(b"00dc" + struct.pack("<I", size))
+        self.f.write(jpeg_bytes)
+        if size % 2 == 1:
+            self.f.write(b"\x00")
+        self.index.append((offset, size))
+        self.frame_count += 1
+
+    def close(self):
+        if self.f.closed:
+            return 0
+        movi_end = self.f.tell()
+        movi_size = movi_end - self.movi_start
+        idx_buf = bytearray()
+        for offset, size in self.index:
+            idx_buf.extend(struct.pack("<4sIII", b"00dc", 0x10, offset, size))
+        self.f.write(b"idx1" + struct.pack("<I", len(idx_buf)) + idx_buf)
+        file_end = self.f.tell()
+
+        elapsed = max(0.1, time.time() - self.start_time)
+        real_fps = max(1.0, self.frame_count / elapsed)
+
+        self.f.seek(4)
+        self.f.write(struct.pack("<I", file_end - 8))
+        self._write_headers(placeholder=False, avg_fps=real_fps, total_frames=self.frame_count)
+        self.f.seek(self.movi_list_size_pos + 4)
+        self.f.write(struct.pack("<I", movi_size))
+        self.f.close()
+        print(f"[KAYIT DURDU] {self.filename} ({self.frame_count} kare, ~{real_fps:.1f} FPS)")
+        return self.frame_count
+
+
+def convert_avi_to_mp4(avi_path: str):
+    if not os.path.isfile(avi_path):
+        return
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        stats["convert_msg"] = "ffmpeg bulunamadı (.avi olarak kaydedildi)"
+        print("[UYARI] ffmpeg bulunamadı! Kurmak için: winget install Gyan.FFmpeg")
+        return
+
+    mp4_path = os.path.splitext(avi_path)[0] + ".mp4"
+    mp4_name = os.path.basename(mp4_path)
+    stats["converting"] = True
+    stats["convert_msg"] = f"MP4 dönüştürülüyor: {mp4_name}..."
+    print(f"[MP4] Dönüştürülüyor: {mp4_name}")
+
+    cmd = [
+        ffmpeg, "-y", "-i", avi_path,
+        "-c:v", "libx264",
+        "-pix_fmt", "yuv420p",
+        "-preset", "fast",
+        "-crf", "23",
+        "-movflags", "+faststart",
+        mp4_path,
+    ]
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if res.returncode == 0 and os.path.isfile(mp4_path) and os.path.getsize(mp4_path) > 0:
+            if not KEEP_AVI_AFTER_CONVERT:
+                try:
+                    os.remove(avi_path)
+                except OSError:
+                    pass
+            stats["convert_msg"] = f"Hazır: {mp4_name}"
+            print(f"[MP4] Tamamlandı: {mp4_path}")
+        else:
+            stats["convert_msg"] = "MP4 dönüştürme başarısız (.avi korundu)"
+            print("[HATA] MP4 dönüştürme başarısız oldu, .avi dosyası korundu.")
+    except OSError as e:
+        stats["convert_msg"] = f"MP4 hatası: {e}"
+        print(f"[HATA] ffmpeg çalıştırılamadı: {e}")
+    finally:
+        stats["converting"] = False
+
+
+def close_active_writer(convert=True):
+    global active_writer
+    avi_to_convert = None
+    with rec_lock:
+        if active_writer is not None:
+            frames = active_writer.close()
+            if frames > 0:
+                avi_to_convert = active_writer.filepath
+            active_writer = None
+        stats["recording"] = False
+        stats["rec_file"] = "-"
+        stats["rec_frames"] = 0
+        stats["rec_seconds"] = 0.0
+
+    if convert and avi_to_convert:
+        threading.Thread(target=convert_avi_to_mp4, args=(avi_to_convert,), daemon=True).start()
+
+
+def list_recordings():
+    if not os.path.isdir(SAVE_DIR):
+        return []
+    files = []
+    for name in os.listdir(SAVE_DIR):
+        if name.lower().endswith((".mp4", ".avi")):
+            full = os.path.join(SAVE_DIR, name)
+            if os.path.isfile(full):
+                size_mb = os.path.getsize(full) / (1024 * 1024)
+                files.append({"name": name, "size_mb": round(size_mb, 2)})
+    files.sort(key=lambda x: x["name"], reverse=True)
+    return files
+
+
+def udp_receiver():
+    global latest_frame, active_writer
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+    sock.settimeout(0.5)
+    sock.bind(("0.0.0.0", 0))
+
+    buf = bytearray()
+    current_fid = None
+    last_keepalive = 0.0
+    fps_counter = 0
+    fps_time = time.time()
+
+    print(f"[UDP] Kamera akışı başlatılıyor: {CAM_IP}:{CAM_PORT}")
+    print(f"[KAYIT KLASÖRÜ] {SAVE_DIR}")
+    if shutil.which("ffmpeg"):
+        print("[MP4] ffmpeg bulundu, kayıtlar otomatik olarak .mp4 formatına çevrilecek.")
+    else:
+        print("[UYARI] ffmpeg bulunamadı! Kurmak için: winget install Gyan.FFmpeg")
+
+    def emit_frame(jpg: bytes):
+        nonlocal fps_counter
+        global latest_frame, active_writer
+        with frame_lock:
+            latest_frame = jpg
+            stats["frames"] += 1
+        frame_event.set()
+        fps_counter += 1
+
+        avi_to_convert = None
+        with rec_lock:
+            if rec_requested:
+                if active_writer is None:
+                    os.makedirs(SAVE_DIR, exist_ok=True)
+                    w, h = get_jpeg_size(jpg)
+                    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                    path = os.path.join(SAVE_DIR, f"kayit_{ts}.avi")
+                    active_writer = MjpegAviWriter(path, w, h, fps=15)
+                    stats["recording"] = True
+                    stats["convert_msg"] = ""
+                    stats["rec_file"] = active_writer.filename
+                    print(f"[KAYIT BAŞLADI] {path} ({w}x{h})")
+                active_writer.write_frame(jpg)
+                stats["rec_frames"] = active_writer.frame_count
+                stats["rec_seconds"] = time.time() - active_writer.start_time
+            elif active_writer is not None:
+                frames = active_writer.close()
+                if frames > 0:
+                    avi_to_convert = active_writer.filepath
+                active_writer = None
+                stats["recording"] = False
+                stats["rec_file"] = "-"
+                stats["rec_frames"] = 0
+                stats["rec_seconds"] = 0.0
+
+        if avi_to_convert:
+            threading.Thread(target=convert_avi_to_mp4, args=(avi_to_convert,), daemon=True).start()
+
+    try:
+        while not stop_flag:
+            now = time.time()
+            if now - last_keepalive >= 1.5:
+                try:
+                    sock.sendto(CMD_START, (CAM_IP, CAM_PORT))
+                except OSError:
+                    pass
+                last_keepalive = now
+
+            try:
+                data, addr = sock.recvfrom(65535)
+            except (socket.timeout, OSError):
+                continue
+
+            if addr[0] != CAM_IP or len(data) <= 8:
+                continue
+
+            stats["packets"] += 1
+            fid = data[0]
+            payload = data[8:]
+
+            if current_fid is None or fid != current_fid:
+                if len(buf) > 0:
+                    soi = buf.find(b"\xff\xd8")
+                    eoi = buf.rfind(b"\xff\xd9")
+                    if soi != -1 and eoi != -1 and eoi > soi:
+                        emit_frame(bytes(buf[soi : eoi + 2]))
+                buf.clear()
+                current_fid = fid
+
+            if payload.startswith(b"\xff\xd8"):
+                buf.clear()
+
+            buf.extend(payload)
+
+            eoi = buf.rfind(b"\xff\xd9")
+            if eoi != -1:
+                soi = buf.find(b"\xff\xd8")
+                if soi != -1 and eoi > soi:
+                    emit_frame(bytes(buf[soi : eoi + 2]))
+                buf.clear()
+
+            if now - fps_time >= 1.0:
+                stats["fps"] = fps_counter / (now - fps_time)
+                fps_counter = 0
+                fps_time = now
+    finally:
+        close_active_writer(convert=False)
+        sock.close()
+
+
+HTML_PAGE = """<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>A9 Canlı Kamera (MP4)</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #111; color: #eee; margin: 0; padding: 20px; display: flex; flex-direction: column; align-items: center; }
+  h2 { margin: 0 0 12px; font-weight: 600; font-size: 18px; }
+  .wrap { background: #000; border: 1px solid #333; border-radius: 10px; overflow: hidden; max-width: 900px; width: 100%; text-align: center; }
+  img { width: 100%; height: auto; display: block; transition: transform 0.2s; }
+  .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: center; margin-top: 14px; background: #1c1c1c; padding: 12px 16px; border-radius: 10px; max-width: 900px; width: 100%; box-sizing: border-box; }
+  label { font-size: 13px; display: flex; align-items: center; gap: 6px; }
+  button { background: #2563eb; color: #fff; border: none; padding: 9px 15px; border-radius: 6px; cursor: pointer; font-size: 13px; font-weight: 500; }
+  button:hover { opacity: 0.92; }
+  #recBtn.idle { background: #dc2626; }
+  #recBtn.active { background: #374151; border: 1px solid #ef4444; }
+  #info { font-size: 13px; color: #9ca3af; margin-top: 10px; }
+  .dot { color: #ef4444; font-weight: 700; }
+  .conv { color: #fbbf24; font-weight: 600; }
+  .files { max-width: 900px; width: 100%; margin-top: 16px; background: #1c1c1c; border-radius: 10px; padding: 12px 16px; box-sizing: border-box; }
+  .files h3 { margin: 0 0 8px; font-size: 14px; color: #d1d5db; }
+  .files ul { list-style: none; padding: 0; margin: 0; font-size: 13px; }
+  .files li { display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid #2a2a2a; }
+  .files li:last-child { border-bottom: none; }
+  .files a { color: #60a5fa; text-decoration: none; }
+</style>
+</head>
+<body>
+  <h2>A9 Kamera — Canlı Yayın & MP4 Kayıt (192.168.4.153)</h2>
+  <div class="wrap">
+    <img id="cam" src="/stream.mjpg" alt="Kamera görüntüsü bekleniyor...">
+  </div>
+  <div class="controls">
+    <button id="recBtn" class="idle" onclick="toggleRec()">● Kaydı Başlat</button>
+    <button onclick="snap()">Fotoğraf Çek</button>
+    <button onclick="rotate()">90° Döndür</button>
+    <label>Parlaklık <input id="br" type="range" min="50" max="200" value="100"></label>
+    <label>Kontrast <input id="ct" type="range" min="50" max="220" value="110"></label>
+    <label>Doygunluk <input id="st" type="range" min="0" max="200" value="100"></label>
+  </div>
+  <div id="info">Bağlanıyor...</div>
+  <div class="files">
+    <h3>Kaydedilen Videolar (a9_kayitlar)</h3>
+    <ul id="fileList"><li>Henüz kayıt yok.</li></ul>
+  </div>
+<script>
+  const img = document.getElementById('cam');
+  const recBtn = document.getElementById('recBtn');
+  const br = document.getElementById('br');
+  const ct = document.getElementById('ct');
+  const st = document.getElementById('st');
+  let deg = 0;
+  let isRecording = false;
+
+  function applyFilter() {
+    img.style.filter = `brightness(${br.value}%) contrast(${ct.value}%) saturate(${st.value}%)`;
+  }
+  br.oninput = ct.oninput = st.oninput = applyFilter;
+  applyFilter();
+
+  function rotate() {
+    deg = (deg + 90) % 360;
+    img.style.transform = `rotate(${deg}deg)`;
+  }
+
+  function snap() {
+    const c = document.createElement('canvas');
+    c.width = img.naturalWidth || 640;
+    c.height = img.naturalHeight || 480;
+    const ctx = c.getContext('2d');
+    ctx.filter = img.style.filter;
+    ctx.drawImage(img, 0, 0, c.width, c.height);
+    const a = document.createElement('a');
+    a.download = `a9_${Date.now()}.jpg`;
+    a.href = c.toDataURL('image/jpeg', 0.95);
+    a.click();
+  }
+
+  async function toggleRec() {
+    const url = isRecording ? '/rec/stop' : '/rec/start';
+    await fetch(url, { method: 'POST' });
+    await refresh();
+  }
+
+  async function refresh() {
+    try {
+      const r = await fetch('/status');
+      const j = await r.json();
+      isRecording = j.recording;
+      const extra = j.convert_msg ? ` | <span class="conv">${j.convert_msg}</span>` : '';
+      if (isRecording) {
+        recBtn.textContent = `■ Kaydı Durdur (${j.rec_seconds.toFixed(0)} sn)`;
+        recBtn.className = 'active';
+        document.getElementById('info').innerHTML =
+          `<span class="dot">● KAYITTA:</span> ${j.rec_file} (${j.rec_frames} kare) | FPS: ${j.fps.toFixed(1)}${extra}`;
+      } else {
+        recBtn.textContent = '● Kaydı Başlat';
+        recBtn.className = 'idle';
+        document.getElementById('info').innerHTML =
+          `Hazır (Kayıt kapalı) | FPS: ${j.fps.toFixed(1)} | Alınan kare: ${j.frames}${extra}`;
+      }
+
+      const ul = document.getElementById('fileList');
+      if (j.files.length === 0) {
+        ul.innerHTML = '<li>Henüz kayıt yok.</li>';
+      } else {
+        ul.innerHTML = j.files.map(f =>
+          `<li><a href="/files/${encodeURIComponent(f.name)}" download>${f.name}</a><span>${f.size_mb.toFixed(2)} MB</span></li>`
+        ).join('');
+      }
+    } catch (e) {}
+  }
+
+  setInterval(refresh, 1000);
+  refresh();
+</script>
+</body>
+</html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return
+
+    def do_POST(self):
+        global rec_requested
+        if self.path == "/rec/start":
+            with rec_lock:
+                rec_requested = True
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"ok": true}')
+        elif self.path == "/rec/stop":
+            with rec_lock:
+                rec_requested = False
+            close_active_writer(convert=True)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"ok": true}')
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_GET(self):
+        if self.path == "/":
+            body = HTML_PAGE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/status":
+            payload = dict(stats)
+            payload["files"] = list_recordings()
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path.startswith("/files/"):
+            name = os.path.basename(self.path[len("/files/") :])
+            full = os.path.join(SAVE_DIR, name)
+            lower = name.lower()
+            if not lower.endswith((".mp4", ".avi")) or not os.path.isfile(full):
+                self.send_response(404)
+                self.end_headers()
+                return
+            mime = "video/mp4" if lower.endswith(".mp4") else "video/x-msvideo"
+            size = os.path.getsize(full)
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+            self.end_headers()
+            with open(full, "rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        elif self.path == "/stream.mjpg":
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            last_sent = None
+            try:
+                while not stop_flag:
+                    frame_event.wait(timeout=1.0)
+                    frame_event.clear()
+                    with frame_lock:
+                        jpg = latest_frame
+                    if jpg is None or jpg is last_sent:
+                        continue
+                    last_sent = jpg
+                    self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n")
+                    self.wfile.write(f"Content-Length: {len(jpg)}\r\n\r\n".encode("ascii"))
+                    self.wfile.write(jpg)
+                    self.wfile.write(b"\r\n")
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+if __name__ == "__main__":
+    t = threading.Thread(target=udp_receiver, daemon=True)
+    t.start()
+    server = ThreadingHTTPServer((WEB_HOST, WEB_PORT), Handler)
+    print(f"[WEB] Tarayıcıda aç: http://127.0.0.1:{WEB_PORT}")
+    print("Durdurmak için Ctrl+C tuşlarına bas.")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        stop_flag = True
+        t.join(timeout=3.0)
+        print("\nKapatıldı.")
